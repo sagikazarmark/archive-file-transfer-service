@@ -52,7 +52,23 @@ cargo install worker-build
 
 This service uses default credential chains and environment variables instead of requiring credentials in API requests. This is more secure and follows cloud best practices.
 
-### Environment Variables
+### Service Configuration
+
+The service can be configured via environment variables:
+
+#### Service Settings
+```bash
+# Default timeout for HTTP requests (default: 300 seconds)
+export FILE_TRANSFER_TIMEOUT_SECS=600
+
+# User agent for HTTP requests (default: file-transfer-service/0.1.0)
+export FILE_TRANSFER_USER_AGENT="MyApp/1.0 file-transfer-service/0.1.0"
+
+# Maximum redirects to follow (default: 10)
+export FILE_TRANSFER_MAX_REDIRECTS=5
+```
+
+### Storage Provider Credentials
 
 #### AWS S3 / S3-Compatible Storage
 ```bash
@@ -252,7 +268,18 @@ console.log(result);
 
 ### Timeout
 
-The `timeout_secs` parameter controls how long to wait for the download. Default is 300 seconds (5 minutes).
+The service supports both service-level and per-request timeouts:
+
+- **Service-level default**: Set via `FILE_TRANSFER_TIMEOUT_SECS` environment variable (default: 300 seconds)
+- **Per-request override**: Set `timeout_secs` in the request (0 = use service default)
+
+```json
+{
+  "url": "https://example.com/large-file.zip",
+  "destination_url": "s3://my-bucket/files/large-file.zip",
+  "timeout_secs": 1800
+}
+```
 
 ### Content Type
 

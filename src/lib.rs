@@ -38,15 +38,11 @@ pub struct TransferRequest {
     pub url: String,
     /// Destination storage URL (e.g., "s3://bucket/path/to/file", "azure://container/path/to/file")
     pub destination_url: String,
-    /// Optional timeout in seconds for download
-    #[serde(default = "default_timeout")]
+    /// Optional timeout in seconds for download (0 = use service default)
+    #[serde(default)]
     pub timeout_secs: u64,
     /// Optional content type to set on upload
     pub content_type: Option<String>,
-}
-
-fn default_timeout() -> u64 {
-    300 // 5 minutes
 }
 
 /// Response from the transfer operation
@@ -55,6 +51,67 @@ pub struct TransferResponse {
     pub success: bool,
     pub destination_url: String,
     pub size_bytes: u64,
+}
+
+/// Service configuration
+#[derive(Debug, Clone)]
+pub struct ServiceConfig {
+    /// Default timeout for HTTP requests in seconds
+    pub default_timeout_secs: u64,
+    /// User agent string for HTTP requests
+    pub user_agent: String,
+    /// Maximum number of redirects to follow
+    pub max_redirects: usize,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            default_timeout_secs: 300, // 5 minutes
+            user_agent: "file-transfer-service/0.1.0".to_string(),
+            max_redirects: 10,
+        }
+    }
+}
+
+impl ServiceConfig {
+    /// Create a new ServiceConfig with custom timeout
+    pub fn with_timeout(timeout_secs: u64) -> Self {
+        Self {
+            default_timeout_secs: timeout_secs,
+            ..Self::default()
+        }
+    }
+
+    /// Create a new ServiceConfig with custom user agent
+    pub fn with_user_agent(user_agent: String) -> Self {
+        Self {
+            user_agent,
+            ..Self::default()
+        }
+    }
+
+    /// Create a ServiceConfig from environment variables
+    pub fn from_env() -> Self {
+        let default_timeout_secs = std::env::var("FILE_TRANSFER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(300);
+
+        let user_agent = std::env::var("FILE_TRANSFER_USER_AGENT")
+            .unwrap_or_else(|_| "file-transfer-service/0.1.0".to_string());
+
+        let max_redirects = std::env::var("FILE_TRANSFER_MAX_REDIRECTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
+
+        Self {
+            default_timeout_secs,
+            user_agent,
+            max_redirects,
+        }
+    }
 }
 
 /// File transfer service
@@ -66,7 +123,34 @@ trait FileTransferService {
     ) -> Result<Json<TransferResponse>, HandlerError>;
 }
 
-struct FileTransferServiceImpl;
+struct FileTransferServiceImpl {
+    client: reqwest::Client,
+    config: ServiceConfig,
+}
+
+impl FileTransferServiceImpl {
+    /// Create a new FileTransferService with the given configuration
+    pub fn new(config: ServiceConfig) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(config.default_timeout_secs))
+            .user_agent(&config.user_agent)
+            .redirect(reqwest::redirect::Policy::limited(config.max_redirects))
+            .build()
+            .context("Failed to create HTTP client")?;
+
+        Ok(Self { client, config })
+    }
+
+    /// Create a new FileTransferService with default settings
+    pub fn with_defaults() -> Result<Self> {
+        Self::new(ServiceConfig::default())
+    }
+
+    /// Create a new FileTransferService using environment variable configuration
+    pub fn from_env() -> Result<Self> {
+        Self::new(ServiceConfig::from_env())
+    }
+}
 
 impl FileTransferService for FileTransferServiceImpl {
     async fn transfer(
@@ -80,15 +164,36 @@ impl FileTransferService for FileTransferServiceImpl {
         let destination = parse_storage_url(&request.destination_url)
             .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
 
+        // Use per-request timeout or fall back to service default
+        let timeout_secs = if request.timeout_secs > 0 {
+            request.timeout_secs
+        } else {
+            self.config.default_timeout_secs
+        };
+
         // Stream file directly from URL to storage in a single atomic operation
         let size_bytes = ctx
             .run(|| {
                 let url = request.url.clone();
-                let timeout = request.timeout_secs;
+                let client = if request.timeout_secs > 0 {
+                    // Create a client with custom timeout for this request
+                    let custom_client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(timeout_secs))
+                        .user_agent(&self.config.user_agent)
+                        .redirect(reqwest::redirect::Policy::limited(
+                            self.config.max_redirects,
+                        ))
+                        .build()
+                        .expect("Failed to create custom HTTP client");
+                    custom_client
+                } else {
+                    // Use the default service client
+                    self.client.clone()
+                };
                 let dest = destination.clone();
                 let content_type = request.content_type.clone();
                 async move {
-                    stream_file_transfer(&url, timeout, &dest, content_type.as_deref())
+                    stream_file_transfer_with_client(&client, &url, &dest, content_type.as_deref())
                         .await
                         .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
                 }
@@ -141,18 +246,12 @@ fn parse_storage_url(url: &str) -> Result<StorageDestination> {
 }
 
 /// Stream file directly from URL to storage without loading into memory
-async fn stream_file_transfer(
+async fn stream_file_transfer_with_client(
+    client: &reqwest::Client,
     url: &str,
-    timeout_secs: u64,
     destination: &StorageDestination,
     content_type: Option<&str>,
 ) -> Result<u64> {
-    // Create HTTP client with timeout
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .context("Failed to create HTTP client")?;
-
     // Start the HTTP request
     let response = client
         .get(url)
@@ -268,13 +367,12 @@ pub fn create_operator(destination: &StorageDestination) -> Result<Operator> {
 // Entry point for the service
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    HttpServer::new(
-        Endpoint::builder()
-            .bind(FileTransferServiceImpl.serve())
-            .build(),
-    )
-    .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-    .await;
+    let service =
+        FileTransferServiceImpl::from_env().expect("Failed to create file transfer service");
+
+    HttpServer::new(Endpoint::builder().bind(service.serve()).build())
+        .listen_and_serve("0.0.0.0:9080".parse().unwrap())
+        .await;
 }
 
 // Tests module

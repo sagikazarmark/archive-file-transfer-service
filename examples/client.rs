@@ -7,11 +7,11 @@ async fn main() -> Result<()> {
     // Restate client endpoint
     let restate_url = "http://localhost:8080";
 
-    // Create transfer request
+    // Create transfer request with custom timeout (10 minutes for large files)
     let request = json!({
         "url": "https://example.com/sample.pdf",
         "destination_url": "s3://my-bucket/documents/sample.pdf",
-        "timeout_secs": 300,
+        "timeout_secs": 600,  // 10 minutes - overrides service default
         "content_type": "application/pdf"
     });
 
@@ -45,6 +45,7 @@ async fn transfer_to_azure() -> Result<()> {
     let request = json!({
         "url": "https://example.com/image.jpg",
         "destination_url": "azure://my-container/images/uploaded.jpg",
+        "timeout_secs": 0,  // Use service default timeout
         "content_type": "image/jpeg"
     });
 
@@ -103,6 +104,36 @@ async fn transfer_to_r2() -> Result<()> {
             std::env::var("CLOUDFLARE_ACCOUNT_ID")?
         ),
         "content_type": "video/mp4"
+    });
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{}/FileTransfer/transfer", restate_url))
+        .json(&request)
+        .send()
+        .await?;
+
+    let result: serde_json::Value = response.json().await?;
+    println!(
+        "Transfer result: {}",
+        serde_json::to_string_pretty(&result)?
+    );
+
+    Ok(())
+}
+
+/// Example: Transfer with default timeout (uses service configuration)
+#[allow(dead_code)]
+async fn transfer_with_default_timeout() -> Result<()> {
+    let restate_url = "http://localhost:8080";
+
+    // When timeout_secs is 0 or omitted, uses the service default
+    // Service default can be set via FILE_TRANSFER_TIMEOUT_SECS environment variable
+    let request = json!({
+        "url": "https://example.com/document.pdf",
+        "destination_url": "s3://my-bucket/docs/document.pdf",
+        // timeout_secs: 0,  // Optional - defaults to 0 (use service default)
+        "content_type": "application/pdf"
     });
 
     let client = reqwest::Client::new();
