@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{create_operator, generate_storage_url, StorageConfig, TransferRequest};
+    use serde_json;
 
     #[test]
     fn test_storage_config_s3_serialization() {
@@ -116,7 +117,9 @@ mod tests {
         let url = generate_storage_url(&config, "path/to/file.pdf");
         assert_eq!(
             url,
-            Some("https://account.r2.cloudflarestorage.com/test-bucket/path/to/file.pdf".to_string())
+            Some(
+                "https://account.r2.cloudflarestorage.com/test-bucket/path/to/file.pdf".to_string()
+            )
         );
     }
 
@@ -131,7 +134,10 @@ mod tests {
         let url = generate_storage_url(&config, "path/to/file.pdf");
         assert_eq!(
             url,
-            Some("https://testaccount.blob.core.windows.net/test-container/path/to/file.pdf".to_string())
+            Some(
+                "https://testaccount.blob.core.windows.net/test-container/path/to/file.pdf"
+                    .to_string()
+            )
         );
     }
 

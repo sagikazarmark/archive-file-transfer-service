@@ -1,12 +1,19 @@
-use anyhow::{Context, Result};
+use anyhow::{Context as AnyhowContext, Result};
 use bytes::Bytes;
-use opendal::{Operator, services};
-use restate_sdk::prelude::*;
+use opendal::{services, Operator};
+use restate_sdk::{
+    context::Context,
+    endpoint::Endpoint,
+    errors::{HandlerError, TerminalError},
+    http_server::HttpServer,
+    serde::Json,
+};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Configuration for the storage backend
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum StorageConfig {
     S3 {
@@ -32,7 +39,7 @@ pub enum StorageConfig {
 }
 
 /// Request to transfer a file from URL to storage
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct TransferRequest {
     /// URL to download from
     pub url: String,
@@ -52,7 +59,7 @@ fn default_timeout() -> u64 {
 }
 
 /// Response from the transfer operation
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TransferResponse {
     pub success: bool,
     pub destination_path: String,
@@ -62,29 +69,32 @@ pub struct TransferResponse {
 
 /// File transfer service
 #[restate_sdk::service]
-#[name = "FileTransfer"]
 trait FileTransferService {
     /// Transfer a file from URL to object storage
-    async fn transfer(request: TransferRequest) -> Result<TransferResponse, HandlerError>;
+    async fn transfer(
+        request: Json<TransferRequest>,
+    ) -> Result<Json<TransferResponse>, HandlerError>;
 }
 
 struct FileTransferServiceImpl;
 
 impl FileTransferService for FileTransferServiceImpl {
     async fn transfer(
+        &self,
         _ctx: Context<'_>,
-        request: TransferRequest,
-    ) -> Result<TransferResponse, HandlerError> {
+        request: Json<TransferRequest>,
+    ) -> Result<Json<TransferResponse>, HandlerError> {
+        let request = request.into_inner();
         // Step 1: Download file from URL
         let file_data = download_file(&request.url, request.timeout_secs)
             .await
-            .map_err(|e| HandlerError::new(TerminalError::INTERNAL, e.to_string()))?;
+            .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
 
         let size_bytes = file_data.len();
 
         // Step 2: Create operator for the storage backend
         let operator = create_operator(&request.storage)
-            .map_err(|e| HandlerError::new(TerminalError::INTERNAL, e.to_string()))?;
+            .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
 
         // Step 3: Upload to storage
         upload_file(
@@ -94,17 +104,17 @@ impl FileTransferService for FileTransferServiceImpl {
             request.content_type.as_deref(),
         )
         .await
-        .map_err(|e| HandlerError::new(TerminalError::INTERNAL, e.to_string()))?;
+        .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
 
         // Step 4: Generate storage URL if possible
         let storage_url = generate_storage_url(&request.storage, &request.destination_path);
 
-        Ok(TransferResponse {
+        Ok(Json(TransferResponse {
             success: true,
             destination_path: request.destination_path,
             size_bytes,
             storage_url,
-        })
+        }))
     }
 }
 
@@ -119,7 +129,7 @@ async fn download_file(url: &str, timeout_secs: u64) -> Result<Bytes> {
         .get(url)
         .send()
         .await
-        .context("Failed to send HTTP request")?;
+        .with_context(|| "Failed to send HTTP request")?;
 
     if !response.status().is_success() {
         anyhow::bail!("HTTP request failed with status: {}", response.status());
@@ -128,13 +138,13 @@ async fn download_file(url: &str, timeout_secs: u64) -> Result<Bytes> {
     let bytes = response
         .bytes()
         .await
-        .context("Failed to read response body")?;
+        .with_context(|| "Failed to read response body")?;
 
     Ok(bytes)
 }
 
 /// Create an OpenDAL operator for the specified storage backend
-fn create_operator(config: &StorageConfig) -> Result<Operator> {
+pub fn create_operator(config: &StorageConfig) -> Result<Operator> {
     match config {
         StorageConfig::S3 {
             bucket,
@@ -153,9 +163,7 @@ fn create_operator(config: &StorageConfig) -> Result<Operator> {
                 builder = builder.endpoint(ep);
             }
 
-            Operator::new(builder)?
-                .finish()
-                .context("Failed to create S3 operator")
+            Ok(Operator::new(builder)?.finish())
         }
         StorageConfig::Azure {
             container,
@@ -167,24 +175,18 @@ fn create_operator(config: &StorageConfig) -> Result<Operator> {
                 .account_name(account_name)
                 .account_key(account_key);
 
-            Operator::new(builder)?
-                .finish()
-                .context("Failed to create Azure Blob operator")
+            Ok(Operator::new(builder)?.finish())
         }
         StorageConfig::Gcs { bucket, credential } => {
             let builder = services::Gcs::default()
                 .bucket(bucket)
                 .credential(credential);
 
-            Operator::new(builder)?
-                .finish()
-                .context("Failed to create GCS operator")
+            Ok(Operator::new(builder)?.finish())
         }
         StorageConfig::Memory {} => {
             let builder = services::Memory::default();
-            Operator::new(builder)?
-                .finish()
-                .context("Failed to create Memory operator")
+            Ok(Operator::new(builder)?.finish())
         }
     }
 }
@@ -196,22 +198,24 @@ async fn upload_file(
     data: Bytes,
     content_type: Option<&str>,
 ) -> Result<()> {
-    let mut write_opts = opendal::WriteOptions::default();
-    
     if let Some(ct) = content_type {
-        write_opts = write_opts.with_content_type(ct);
+        operator
+            .write_with(path, data)
+            .content_type(ct)
+            .await
+            .with_context(|| "Failed to upload file to storage")?;
+    } else {
+        operator
+            .write(path, data)
+            .await
+            .with_context(|| "Failed to upload file to storage")?;
     }
-
-    operator
-        .write_with(path, data, write_opts)
-        .await
-        .context("Failed to upload file to storage")?;
 
     Ok(())
 }
 
 /// Generate a storage URL for the uploaded file (if applicable)
-fn generate_storage_url(config: &StorageConfig, path: &str) -> Option<String> {
+pub fn generate_storage_url(config: &StorageConfig, path: &str) -> Option<String> {
     match config {
         StorageConfig::S3 {
             bucket,
@@ -236,15 +240,25 @@ fn generate_storage_url(config: &StorageConfig, path: &str) -> Option<String> {
             "https://{}.blob.core.windows.net/{}/{}",
             account_name, container, path
         )),
-        StorageConfig::Gcs { bucket, .. } => {
-            Some(format!("https://storage.googleapis.com/{}/{}", bucket, path))
-        }
+        StorageConfig::Gcs { bucket, .. } => Some(format!(
+            "https://storage.googleapis.com/{}/{}",
+            bucket, path
+        )),
         StorageConfig::Memory {} => None,
     }
 }
 
 // Entry point for the service
-restate_sdk::service_main!(FileTransferServiceImpl);
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    HttpServer::new(
+        Endpoint::builder()
+            .bind(FileTransferServiceImpl.serve())
+            .build(),
+    )
+    .listen_and_serve("0.0.0.0:9080".parse().unwrap())
+    .await;
+}
 
 // Tests module
 #[cfg(test)]
