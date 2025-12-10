@@ -6,18 +6,11 @@ use serde_json::json;
 async fn main() -> Result<()> {
     // Restate client endpoint
     let restate_url = "http://localhost:8080";
-    
+
     // Create transfer request
     let request = json!({
         "url": "https://example.com/sample.pdf",
-        "destination_path": "documents/sample.pdf",
-        "storage": {
-            "type": "s3",
-            "bucket": "my-bucket",
-            "region": "us-east-1",
-            "access_key_id": std::env::var("AWS_ACCESS_KEY_ID")?,
-            "secret_access_key": std::env::var("AWS_SECRET_ACCESS_KEY")?,
-        },
+        "destination_url": "s3://my-bucket/documents/sample.pdf",
         "timeout_secs": 300,
         "content_type": "application/pdf"
     });
@@ -32,7 +25,10 @@ async fn main() -> Result<()> {
 
     if response.status().is_success() {
         let result: serde_json::Value = response.json().await?;
-        println!("Transfer successful: {}", serde_json::to_string_pretty(&result)?);
+        println!(
+            "Transfer successful: {}",
+            serde_json::to_string_pretty(&result)?
+        );
     } else {
         eprintln!("Transfer failed: {}", response.status());
         eprintln!("Response: {}", response.text().await?);
@@ -45,16 +41,10 @@ async fn main() -> Result<()> {
 #[allow(dead_code)]
 async fn transfer_to_azure() -> Result<()> {
     let restate_url = "http://localhost:8080";
-    
+
     let request = json!({
         "url": "https://example.com/image.jpg",
-        "destination_path": "images/uploaded.jpg",
-        "storage": {
-            "type": "azure",
-            "container": "my-container",
-            "account_name": "myaccount",
-            "account_key": std::env::var("AZURE_ACCOUNT_KEY")?,
-        },
+        "destination_url": "azure://my-container/images/uploaded.jpg",
         "content_type": "image/jpeg"
     });
 
@@ -66,7 +56,10 @@ async fn transfer_to_azure() -> Result<()> {
         .await?;
 
     let result: serde_json::Value = response.json().await?;
-    println!("Transfer result: {}", serde_json::to_string_pretty(&result)?);
+    println!(
+        "Transfer result: {}",
+        serde_json::to_string_pretty(&result)?
+    );
 
     Ok(())
 }
@@ -75,15 +68,10 @@ async fn transfer_to_azure() -> Result<()> {
 #[allow(dead_code)]
 async fn transfer_to_gcs() -> Result<()> {
     let restate_url = "http://localhost:8080";
-    
+
     let request = json!({
         "url": "https://example.com/data.json",
-        "destination_path": "data/uploaded.json",
-        "storage": {
-            "type": "gcs",
-            "bucket": "my-gcs-bucket",
-            "credential": std::env::var("GCS_CREDENTIAL")?,
-        },
+        "destination_url": "gcs://my-gcs-bucket/data/uploaded.json",
         "content_type": "application/json"
     });
 
@@ -95,7 +83,10 @@ async fn transfer_to_gcs() -> Result<()> {
         .await?;
 
     let result: serde_json::Value = response.json().await?;
-    println!("Transfer result: {}", serde_json::to_string_pretty(&result)?);
+    println!(
+        "Transfer result: {}",
+        serde_json::to_string_pretty(&result)?
+    );
 
     Ok(())
 }
@@ -104,21 +95,13 @@ async fn transfer_to_gcs() -> Result<()> {
 #[allow(dead_code)]
 async fn transfer_to_r2() -> Result<()> {
     let restate_url = "http://localhost:8080";
-    
+
     let request = json!({
         "url": "https://example.com/video.mp4",
-        "destination_path": "videos/uploaded.mp4",
-        "storage": {
-            "type": "s3",
-            "bucket": "my-r2-bucket",
-            "region": "auto",
-            "access_key_id": std::env::var("R2_ACCESS_KEY_ID")?,
-            "secret_access_key": std::env::var("R2_SECRET_ACCESS_KEY")?,
-            "endpoint": format!(
-                "https://{}.r2.cloudflarestorage.com",
-                std::env::var("CLOUDFLARE_ACCOUNT_ID")?
-            ),
-        },
+        "destination_url": format!(
+            "s3://my-r2-bucket/videos/uploaded.mp4?endpoint=https://{}.r2.cloudflarestorage.com",
+            std::env::var("CLOUDFLARE_ACCOUNT_ID")?
+        ),
         "content_type": "video/mp4"
     });
 
@@ -130,7 +113,10 @@ async fn transfer_to_r2() -> Result<()> {
         .await?;
 
     let result: serde_json::Value = response.json().await?;
-    println!("Transfer result: {}", serde_json::to_string_pretty(&result)?);
+    println!(
+        "Transfer result: {}",
+        serde_json::to_string_pretty(&result)?
+    );
 
     Ok(())
 }

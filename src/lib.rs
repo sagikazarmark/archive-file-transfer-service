@@ -1,7 +1,6 @@
 use anyhow::{Context as AnyhowContext, Result};
 use futures::StreamExt;
 use opendal::{services, Operator};
-
 use restate_sdk::{
     context::Context,
     endpoint::Endpoint,
@@ -13,31 +12,23 @@ use restate_sdk::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use url::Url;
 
-/// Configuration for the storage backend
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum StorageConfig {
-    S3 {
-        bucket: String,
-        region: String,
-        access_key_id: String,
-        secret_access_key: String,
-        #[serde(default)]
-        endpoint: Option<String>,
-    },
-    Azure {
-        container: String,
-        account_name: String,
-        account_key: String,
-    },
-    Gcs {
-        bucket: String,
-        credential: String,
-    },
-    Memory {
-        // For testing
-    },
+/// Parsed storage destination
+#[derive(Debug, Clone)]
+pub struct StorageDestination {
+    pub storage_type: StorageType,
+    pub bucket_or_container: String,
+    pub path: String,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StorageType {
+    S3,
+    Azure,
+    Gcs,
+    Memory,
 }
 
 /// Request to transfer a file from URL to storage
@@ -45,10 +36,8 @@ pub enum StorageConfig {
 pub struct TransferRequest {
     /// URL to download from
     pub url: String,
-    /// Destination path in the bucket
-    pub destination_path: String,
-    /// Storage configuration
-    pub storage: StorageConfig,
+    /// Destination storage URL (e.g., "s3://bucket/path/to/file", "azure://container/path/to/file")
+    pub destination_url: String,
     /// Optional timeout in seconds for download
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
@@ -64,9 +53,8 @@ fn default_timeout() -> u64 {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TransferResponse {
     pub success: bool,
-    pub destination_path: String,
+    pub destination_url: String,
     pub size_bytes: u64,
-    pub storage_url: Option<String>,
 }
 
 /// File transfer service
@@ -88,46 +76,75 @@ impl FileTransferService for FileTransferServiceImpl {
     ) -> Result<Json<TransferResponse>, HandlerError> {
         let request = request.into_inner();
 
+        // Parse the destination URL
+        let destination = parse_storage_url(&request.destination_url)
+            .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
+
         // Stream file directly from URL to storage in a single atomic operation
         let size_bytes = ctx
             .run(|| {
                 let url = request.url.clone();
                 let timeout = request.timeout_secs;
-                let storage_config = request.storage.clone();
-                let dest_path = request.destination_path.clone();
+                let dest = destination.clone();
                 let content_type = request.content_type.clone();
                 async move {
-                    stream_file_transfer(
-                        &url,
-                        timeout,
-                        &storage_config,
-                        &dest_path,
-                        content_type.as_deref(),
-                    )
-                    .await
-                    .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
+                    stream_file_transfer(&url, timeout, &dest, content_type.as_deref())
+                        .await
+                        .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
                 }
             })
             .await?;
 
-        // Generate storage URL if possible
-        let storage_url = generate_storage_url(&request.storage, &request.destination_path);
-
         Ok(Json(TransferResponse {
             success: true,
-            destination_path: request.destination_path,
+            destination_url: request.destination_url,
             size_bytes,
-            storage_url,
         }))
     }
+}
+
+/// Parse storage URL into components
+fn parse_storage_url(url: &str) -> Result<StorageDestination> {
+    let parsed_url = Url::parse(url).context("Invalid storage URL format")?;
+
+    let storage_type = match parsed_url.scheme() {
+        "s3" => StorageType::S3,
+        "azure" | "azblob" => StorageType::Azure,
+        "gcs" | "gs" => StorageType::Gcs,
+        "memory" => StorageType::Memory,
+        scheme => anyhow::bail!("Unsupported storage scheme: {}", scheme),
+    };
+
+    let bucket_or_container = parsed_url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing bucket/container name in URL"))?
+        .to_string();
+
+    let path = parsed_url.path().trim_start_matches('/').to_string();
+
+    if path.is_empty() {
+        anyhow::bail!("Missing path in storage URL");
+    }
+
+    // Extract custom endpoint from query parameters or fragment
+    let endpoint = parsed_url
+        .query_pairs()
+        .find(|(key, _)| key == "endpoint")
+        .map(|(_, value)| value.to_string());
+
+    Ok(StorageDestination {
+        storage_type,
+        bucket_or_container,
+        path,
+        endpoint,
+    })
 }
 
 /// Stream file directly from URL to storage without loading into memory
 async fn stream_file_transfer(
     url: &str,
     timeout_secs: u64,
-    storage_config: &StorageConfig,
-    destination_path: &str,
+    destination: &StorageDestination,
     content_type: Option<&str>,
 ) -> Result<u64> {
     // Create HTTP client with timeout
@@ -148,7 +165,7 @@ async fn stream_file_transfer(
     }
 
     // Create storage operator
-    let operator = create_operator(storage_config).context("Failed to create storage operator")?;
+    let operator = create_operator(destination).context("Failed to create storage operator")?;
 
     // Get the response stream
     let mut stream = response.bytes_stream();
@@ -157,13 +174,13 @@ async fn stream_file_transfer(
     // Create a writer for the storage backend
     let mut writer = if let Some(ct) = content_type {
         operator
-            .writer_with(destination_path)
+            .writer_with(&destination.path)
             .content_type(ct)
             .await
             .context("Failed to create storage writer")?
     } else {
         operator
-            .writer(destination_path)
+            .writer(&destination.path)
             .await
             .context("Failed to create storage writer")?
     };
@@ -189,85 +206,62 @@ async fn stream_file_transfer(
     Ok(size_bytes)
 }
 
-/// Create an OpenDAL operator for the specified storage backend
-pub fn create_operator(config: &StorageConfig) -> Result<Operator> {
-    match config {
-        StorageConfig::S3 {
-            bucket,
-            region,
-            access_key_id,
-            secret_access_key,
-            endpoint,
-        } => {
-            let mut builder = services::S3::default()
-                .bucket(bucket)
-                .region(region)
-                .access_key_id(access_key_id)
-                .secret_access_key(secret_access_key);
+/// Create an OpenDAL operator for the specified storage backend using default credentials
+pub fn create_operator(destination: &StorageDestination) -> Result<Operator> {
+    match destination.storage_type {
+        StorageType::S3 => {
+            let mut builder = services::S3::default().bucket(&destination.bucket_or_container);
 
-            if let Some(ep) = endpoint {
-                builder = builder.endpoint(ep);
+            // Use default credential chain (environment variables, IAM roles, etc.)
+            if let Ok(region) = std::env::var("AWS_REGION") {
+                builder = builder.region(&region);
+            }
+
+            if let Ok(access_key) = std::env::var("AWS_ACCESS_KEY_ID") {
+                builder = builder.access_key_id(&access_key);
+            }
+
+            if let Ok(secret_key) = std::env::var("AWS_SECRET_ACCESS_KEY") {
+                builder = builder.secret_access_key(&secret_key);
+            }
+
+            if let Some(endpoint) = &destination.endpoint {
+                builder = builder.endpoint(endpoint);
+            } else if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
+                builder = builder.endpoint(&endpoint);
             }
 
             Ok(Operator::new(builder)?.finish())
         }
-        StorageConfig::Azure {
-            container,
-            account_name,
-            account_key,
-        } => {
-            let builder = services::Azblob::default()
-                .container(container)
-                .account_name(account_name)
-                .account_key(account_key);
+        StorageType::Azure => {
+            let mut builder =
+                services::Azblob::default().container(&destination.bucket_or_container);
+
+            // Use default credential chain
+            if let Ok(account_name) = std::env::var("AZURE_STORAGE_ACCOUNT") {
+                builder = builder.account_name(&account_name);
+            }
+
+            if let Ok(account_key) = std::env::var("AZURE_STORAGE_KEY") {
+                builder = builder.account_key(&account_key);
+            }
 
             Ok(Operator::new(builder)?.finish())
         }
-        StorageConfig::Gcs { bucket, credential } => {
-            let builder = services::Gcs::default()
-                .bucket(bucket)
-                .credential(credential);
+        StorageType::Gcs => {
+            let mut builder = services::Gcs::default().bucket(&destination.bucket_or_container);
+
+            // Use default credential chain (service account, environment variables, etc.)
+            if let Ok(credential) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+                builder = builder.credential(&credential);
+            }
 
             Ok(Operator::new(builder)?.finish())
         }
-        StorageConfig::Memory {} => {
+        StorageType::Memory => {
             let builder = services::Memory::default();
             Ok(Operator::new(builder)?.finish())
         }
-    }
-}
-
-/// Generate a storage URL for the uploaded file (if applicable)
-pub fn generate_storage_url(config: &StorageConfig, path: &str) -> Option<String> {
-    match config {
-        StorageConfig::S3 {
-            bucket,
-            region,
-            endpoint,
-            ..
-        } => {
-            if let Some(ep) = endpoint {
-                Some(format!("{}/{}/{}", ep, bucket, path))
-            } else {
-                Some(format!(
-                    "https://{}.s3.{}.amazonaws.com/{}",
-                    bucket, region, path
-                ))
-            }
-        }
-        StorageConfig::Azure {
-            container,
-            account_name,
-            ..
-        } => Some(format!(
-            "https://{}.blob.core.windows.net/{}/{}",
-            account_name, container, path
-        )),
-        StorageConfig::Gcs { bucket, .. } => Some(format!(
-            "https://storage.googleapis.com/{}/{}",
-            bucket, path
-        )),
-        StorageConfig::Memory {} => None,
     }
 }
 

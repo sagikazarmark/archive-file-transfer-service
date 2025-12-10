@@ -1,15 +1,18 @@
 # File Transfer Restate Service
 
-A Restate service written in Rust that downloads files from URLs and uploads them to object storage (S3, Azure Blob, GCS, or any S3-compatible storage like Cloudflare R2). Compiles to WebAssembly for deployment on Cloudflare Workers.
+A Restate service written in Rust that downloads files from URLs and uploads them to object storage (S3, Azure Blob, GCS, or any S3-compatible storage like Cloudflare R2). Features memory-efficient streaming for large files and uses default credential chains for authentication.
 
 ## Features
 
 - ✅ Download files from any HTTP/HTTPS URL
+- ✅ Memory-efficient streaming (handles files from 5MB to 5GB+)
 - ✅ Upload to multiple storage backends:
   - AWS S3
   - Azure Blob Storage
   - Google Cloud Storage
   - S3-compatible storage (e.g., Cloudflare R2, MinIO, DigitalOcean Spaces)
+- ✅ Simple URL-based destination format
+- ✅ Default credential chain support (environment variables, IAM roles, service accounts)
 - ✅ Unified object storage abstraction via OpenDAL
 - ✅ Compiles to WebAssembly (wasm32-unknown-unknown)
 - ✅ Deployable to Cloudflare Workers
@@ -20,10 +23,12 @@ A Restate service written in Rust that downloads files from URLs and uploads the
 ## Architecture
 
 This service uses:
-- **Restate SDK**: For durable, reliable service execution
+- **Restate SDK**: For durable, reliable service execution with fault tolerance
 - **OpenDAL**: Universal object storage abstraction supporting all major providers
-- **Reqwest**: HTTP client with WASM support
+- **Reqwest**: HTTP client with streaming support and WASM compatibility
 - **Worker**: Cloudflare Workers runtime for Rust
+
+The service streams data directly from HTTP responses to storage without loading entire files into memory, making it suitable for large file transfers.
 
 ## Prerequisites
 
@@ -42,6 +47,39 @@ npm install -g wrangler
 # Install worker-build for WASM compilation
 cargo install worker-build
 ```
+
+## Configuration
+
+This service uses default credential chains and environment variables instead of requiring credentials in API requests. This is more secure and follows cloud best practices.
+
+### Environment Variables
+
+#### AWS S3 / S3-Compatible Storage
+```bash
+export AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=your-access-key
+export AWS_SECRET_ACCESS_KEY=your-secret-key
+export AWS_ENDPOINT_URL=https://custom-endpoint.com  # For S3-compatible storage
+```
+
+#### Azure Blob Storage
+```bash
+export AZURE_STORAGE_ACCOUNT=your-account-name
+export AZURE_STORAGE_KEY=your-account-key
+```
+
+#### Google Cloud Storage
+```bash
+export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
+```
+
+### Cloud Provider Credentials
+
+The service also supports cloud-native authentication:
+
+- **AWS**: IAM roles, instance profiles, ECS task roles
+- **Azure**: Managed identities, service principals
+- **GCP**: Service accounts, workload identity
 
 ## Building
 
@@ -73,16 +111,19 @@ cargo build --target wasm32-unknown-unknown --release
 # For AWS S3
 wrangler secret put AWS_ACCESS_KEY_ID
 wrangler secret put AWS_SECRET_ACCESS_KEY
+wrangler secret put AWS_REGION
 
 # For Azure Blob Storage
-wrangler secret put AZURE_ACCOUNT_KEY
+wrangler secret put AZURE_STORAGE_ACCOUNT
+wrangler secret put AZURE_STORAGE_KEY
 
 # For Google Cloud Storage
-wrangler secret put GCS_CREDENTIAL
+wrangler secret put GOOGLE_APPLICATION_CREDENTIALS
 
 # For Cloudflare R2
-wrangler secret put R2_ACCESS_KEY_ID
-wrangler secret put R2_SECRET_ACCESS_KEY
+wrangler secret put AWS_ACCESS_KEY_ID   # R2 uses S3-compatible API
+wrangler secret put AWS_SECRET_ACCESS_KEY
+wrangler secret put AWS_ENDPOINT_URL    # R2 endpoint
 ```
 
 3. Deploy:
@@ -117,14 +158,7 @@ The service exposes a single endpoint: `FileTransfer/transfer`
 ```json
 {
   "url": "https://example.com/file.pdf",
-  "destination_path": "documents/file.pdf",
-  "storage": {
-    "type": "s3",
-    "bucket": "my-bucket",
-    "region": "us-east-1",
-    "access_key_id": "AKIAIOSFODNN7EXAMPLE",
-    "secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-  },
+  "destination_url": "s3://my-bucket/documents/file.pdf",
   "timeout_secs": 300,
   "content_type": "application/pdf"
 }
@@ -135,58 +169,38 @@ The service exposes a single endpoint: `FileTransfer/transfer`
 ```json
 {
   "success": true,
-  "destination_path": "documents/file.pdf",
-  "size_bytes": 1024000,
-  "storage_url": "https://my-bucket.s3.us-east-1.amazonaws.com/documents/file.pdf"
+  "destination_url": "s3://my-bucket/documents/file.pdf",
+  "size_bytes": 1024000
 }
 ```
 
-### Storage Configuration Examples
+### Supported Destination URL Formats
 
 #### AWS S3
-
-```json
-{
-  "type": "s3",
-  "bucket": "my-bucket",
-  "region": "us-east-1",
-  "access_key_id": "AKIAIOSFODNN7EXAMPLE",
-  "secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-}
+```
+s3://bucket-name/path/to/file.pdf
 ```
 
 #### Cloudflare R2
-
-```json
-{
-  "type": "s3",
-  "bucket": "my-r2-bucket",
-  "region": "auto",
-  "access_key_id": "your-r2-access-key-id",
-  "secret_access_key": "your-r2-secret-access-key",
-  "endpoint": "https://your-account-id.r2.cloudflarestorage.com"
-}
+```
+s3://bucket-name/path/to/file.pdf?endpoint=https://account-id.r2.cloudflarestorage.com
 ```
 
 #### Azure Blob Storage
-
-```json
-{
-  "type": "azure",
-  "container": "my-container",
-  "account_name": "myaccount",
-  "account_key": "your-account-key"
-}
+```
+azure://container-name/path/to/file.pdf
+azblob://container-name/path/to/file.pdf
 ```
 
 #### Google Cloud Storage
+```
+gcs://bucket-name/path/to/file.pdf
+gs://bucket-name/path/to/file.pdf
+```
 
-```json
-{
-  "type": "gcs",
-  "bucket": "my-gcs-bucket",
-  "credential": "your-service-account-json"
-}
+#### Memory (for testing)
+```
+memory://test-container/path/to/file.pdf
 ```
 
 ### Example: Using cURL
@@ -196,14 +210,7 @@ curl -X POST http://localhost:8080/FileTransfer/transfer \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://example.com/sample.pdf",
-    "destination_path": "uploads/sample.pdf",
-    "storage": {
-      "type": "s3",
-      "bucket": "my-bucket",
-      "region": "us-east-1",
-      "access_key_id": "AKIAIOSFODNN7EXAMPLE",
-      "secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-    },
+    "destination_url": "s3://my-bucket/uploads/sample.pdf",
     "timeout_secs": 300,
     "content_type": "application/pdf"
   }'
@@ -217,6 +224,12 @@ See `examples/client.rs` for complete examples:
 cargo run --example client
 ```
 
+The examples show how to:
+- Transfer to AWS S3
+- Transfer to Azure Blob Storage
+- Transfer to Google Cloud Storage
+- Transfer to Cloudflare R2
+
 ### Example: Using TypeScript/JavaScript
 
 ```typescript
@@ -225,14 +238,7 @@ const response = await fetch('http://localhost:8080/FileTransfer/transfer', {
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
     url: 'https://example.com/file.pdf',
-    destination_path: 'uploads/file.pdf',
-    storage: {
-      type: 's3',
-      bucket: 'my-bucket',
-      region: 'us-east-1',
-      access_key_id: process.env.AWS_ACCESS_KEY_ID,
-      secret_access_key: process.env.AWS_SECRET_ACCESS_KEY,
-    },
+    destination_url: 's3://my-bucket/uploads/file.pdf',
     timeout_secs: 300,
     content_type: 'application/pdf',
   }),
@@ -242,7 +248,7 @@ const result = await response.json();
 console.log(result);
 ```
 
-## Configuration
+## Configuration Options
 
 ### Timeout
 
@@ -252,12 +258,36 @@ The `timeout_secs` parameter controls how long to wait for the download. Default
 
 The `content_type` parameter is optional but recommended. It sets the `Content-Type` header on the uploaded object, which affects how browsers and CDNs handle the file.
 
+### Custom Endpoints
+
+For S3-compatible storage, you can specify custom endpoints in two ways:
+
+1. **Query parameter** (recommended for per-request customization):
+   ```
+   s3://bucket/path/file.pdf?endpoint=https://custom-endpoint.com
+   ```
+
+2. **Environment variable** (for global configuration):
+   ```bash
+   export AWS_ENDPOINT_URL=https://custom-endpoint.com
+   ```
+
+## Memory Efficiency
+
+This service is designed to handle large files efficiently:
+
+- **Streaming**: Files are streamed directly from download to upload without loading into memory
+- **Chunked processing**: Data is processed in small chunks, keeping memory usage constant
+- **No intermediate storage**: No temporary files are created
+
+This means you can transfer files of any size (5MB to 5GB+) without running out of memory.
+
 ## Error Handling
 
 The service returns appropriate error codes:
 
-- `400 Bad Request`: Invalid request format
-- `500 Internal Server Error`: Download or upload failure
+- `400 Bad Request`: Invalid request format or unsupported destination URL
+- `500 Internal Server Error`: Download, upload, or authentication failure
 - `200 OK`: Successful transfer
 
 Error responses include descriptive messages:
@@ -267,6 +297,15 @@ Error responses include descriptive messages:
   "error": "Failed to download file: HTTP request failed with status: 404"
 }
 ```
+
+## Fault Tolerance
+
+Thanks to Restate's durable execution:
+
+- **Atomic operations**: Download and upload happen in a single atomic transaction
+- **Automatic retries**: Failed operations are automatically retried
+- **State persistence**: Progress is tracked and resumed on failures
+- **No duplicate work**: Successfully completed operations aren't repeated on retry
 
 ## Testing
 
@@ -282,6 +321,7 @@ For integration tests with real storage:
 # Set environment variables
 export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
+export AWS_REGION=us-east-1
 
 # Run tests
 cargo test --features integration-tests
@@ -291,25 +331,34 @@ cargo test --features integration-tests
 
 ### Security
 
-- Store credentials in environment variables or secrets management
-- Use IAM roles when running in cloud environments
-- Implement request authentication/authorization
-- Validate URLs before downloading (allow-list domains)
-- Set appropriate timeout limits
+- Use environment variables or cloud-native authentication instead of hardcoded credentials
+- Use IAM roles, managed identities, or service accounts when running in cloud environments
+- Implement request authentication/authorization as needed
+- Validate URLs before downloading (consider allow-listing domains)
+- Set appropriate timeout limits to prevent resource exhaustion
+- Consider implementing rate limiting
 
 ### Performance
 
-- For large files, consider streaming to avoid memory issues
+- Service streams data directly, avoiding memory issues with large files
 - Use CDN in front of storage for frequently accessed files
-- Monitor and set appropriate timeout values
-- Consider implementing retry logic for failed downloads
+- Monitor and set appropriate timeout values based on expected file sizes
+- Consider the network bandwidth between the service and both source and destination
 
 ### Monitoring
 
-- Log all transfers with metadata
-- Track transfer times and sizes
-- Monitor storage costs
-- Set up alerts for failures
+- Log all transfers with metadata (source URL, destination, size, duration)
+- Track transfer success/failure rates
+- Monitor transfer times and sizes
+- Monitor storage costs and usage patterns
+- Set up alerts for repeated failures
+
+### Scalability
+
+- Service is stateless and can be horizontally scaled
+- Restate handles concurrency and ensures each transfer completes exactly once
+- Consider storage provider rate limits and quotas
+- Monitor bandwidth usage and costs
 
 ## Troubleshooting
 
@@ -329,18 +378,34 @@ If you encounter WASM compilation errors:
 
 ### Storage Connection Issues
 
-- Verify credentials are correct
+- Verify credentials are correct and have necessary permissions
 - Check network connectivity to storage endpoints
 - Ensure bucket/container exists and has proper permissions
-- For S3-compatible storage, verify the endpoint URL
+- For S3-compatible storage, verify the endpoint URL format
+- Check for any firewall or network security group restrictions
 
-### Memory Issues with Large Files
+### Authentication Issues
 
-For very large files, you may need to implement streaming:
+- Verify environment variables are set correctly
+- For cloud deployments, ensure roles/identities have correct permissions
+- Check credential precedence (environment variables override IAM roles)
+- Validate service account files are accessible and valid
 
-1. Stream download in chunks
-2. Upload in multipart mode
-3. Use temporary disk storage if needed
+### URL Format Issues
+
+- Ensure destination URLs follow the supported formats
+- Check that bucket/container names are valid for the storage provider
+- Verify path doesn't start with `/` (it's added automatically)
+- For custom endpoints, ensure the URL is properly formatted
+
+### Large File Issues
+
+The service is designed for large files, but if you encounter issues:
+
+- Check available memory in your deployment environment
+- Verify network stability for long-running transfers
+- Consider increasing timeout values for very large files
+- Monitor bandwidth utilization
 
 ## License
 
@@ -349,3 +414,12 @@ MIT
 ## Contributing
 
 Contributions welcome! Please open an issue or PR.
+
+## Roadmap
+
+- [ ] Support for signed URLs and presigned uploads
+- [ ] Progress callbacks and transfer status tracking
+- [ ] Webhook notifications on completion
+- [ ] Support for additional storage providers
+- [ ] Batch transfer operations
+- [ ] File validation and checksum verification
