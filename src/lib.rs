@@ -1,6 +1,6 @@
 use anyhow::{Context as AnyhowContext, Result};
 use futures::StreamExt;
-use opendal::{services, Operator};
+use opendal::{services, Operator, Scheme};
 use restate_sdk::{
     context::Context,
     errors::{HandlerError, TerminalError},
@@ -9,8 +9,46 @@ use restate_sdk::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 use url::Url;
+
+/// # Environment Variable Support
+///
+/// This service now supports automatic credential detection using environment variables.
+/// The new `create_operator` function will automatically pick up standard environment
+/// variables for each storage provider:
+///
+/// ## AWS S3
+/// - `AWS_ACCESS_KEY_ID` - AWS access key ID
+/// - `AWS_SECRET_ACCESS_KEY` - AWS secret access key
+/// - `AWS_SESSION_TOKEN` - AWS session token (for temporary credentials)
+/// - `AWS_REGION` - AWS region (e.g., "us-east-1")
+/// - `AWS_ENDPOINT_URL` - Custom S3-compatible endpoint
+///
+/// ## Azure Blob Storage
+/// - `AZURE_STORAGE_ACCOUNT` - Storage account name
+/// - `AZURE_STORAGE_KEY` - Storage account key
+///
+/// ## Google Cloud Storage
+/// - `GOOGLE_APPLICATION_CREDENTIALS` - Path to service account JSON file
+///
+/// ## Example Usage with Environment Variables
+/// ```bash
+/// # Set AWS credentials
+/// export AWS_ACCESS_KEY_ID="your-access-key"
+/// export AWS_SECRET_ACCESS_KEY="your-secret-key"
+/// export AWS_REGION="us-east-1"
+///
+/// # Or for Azure
+/// export AZURE_STORAGE_ACCOUNT="youraccount"
+/// export AZURE_STORAGE_KEY="your-key"
+///
+/// # Or for GCS
+/// export GOOGLE_APPLICATION_CREDENTIALS="/path/to/service-account.json"
+/// ```
+///
+/// The service will automatically detect and use these credentials without
+/// requiring them to be specified in the destination URL.
 
 /// Parsed storage destination
 #[derive(Debug, Clone)]
@@ -33,7 +71,9 @@ pub enum StorageType {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct DownloadRequest {
     /// URL to download from
-    pub url: String,
+    pub url: Url,
+    // Some path
+    pub path: PathBuf,
     /// Destination storage URL (e.g., "s3://bucket/path/to/file", "azure://container/path/to/file")
     pub destination_url: String,
     /// Optional timeout in seconds for download (0 = use service default)
@@ -188,7 +228,7 @@ impl DownloadService for DownloadServiceImpl {
                             )))
                         })?;
 
-                    stream_file_transfer_with_client(&client, &url, &dest, content_type.as_deref())
+                    stream_file_transfer_with_client(&client, url, &dest, content_type.as_deref())
                         .await
                         .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
                 }
@@ -204,7 +244,7 @@ impl DownloadService for DownloadServiceImpl {
 }
 
 /// Parse storage URL into components
-fn parse_storage_url(url: &str) -> Result<StorageDestination> {
+pub fn parse_storage_url(url: &str) -> Result<StorageDestination> {
     let parsed_url = Url::parse(url).context("Invalid storage URL format")?;
 
     let storage_type = match parsed_url.scheme() {
@@ -243,7 +283,7 @@ fn parse_storage_url(url: &str) -> Result<StorageDestination> {
 /// Stream file directly from URL to storage without loading into memory
 async fn stream_file_transfer_with_client(
     client: &reqwest::Client,
-    url: &str,
+    url: Url,
     destination: &StorageDestination,
     content_type: Option<&str>,
 ) -> Result<u64> {
@@ -300,8 +340,116 @@ async fn stream_file_transfer_with_client(
     Ok(size_bytes)
 }
 
-/// Create an OpenDAL operator for the specified storage backend using default credentials
+/// Create an OpenDAL operator using from_iter with fallback to manual creation
 pub fn create_operator(destination: &StorageDestination) -> Result<Operator> {
+    // Try using from_iter first for better credential chain support
+    match create_operator_from_iter(destination) {
+        Ok(op) => Ok(op),
+        Err(_) => {
+            // Fallback to the current manual approach
+            create_operator_manual(destination)
+        }
+    }
+}
+
+/// Create an OpenDAL operator using from_iter approach (for OpenDAL 0.49)
+fn create_operator_from_iter(destination: &StorageDestination) -> Result<Operator> {
+    let config = build_opendal_config(destination)?;
+    let scheme = get_scheme(destination);
+
+    Operator::via_iter(scheme, config).context("Failed to create operator from config")
+}
+
+/// Build OpenDAL configuration from destination and environment variables
+fn build_opendal_config(destination: &StorageDestination) -> Result<Vec<(String, String)>> {
+    let mut config = Vec::new();
+
+    match destination.storage_type {
+        StorageType::S3 => {
+            config.push((
+                "bucket".to_string(),
+                destination.bucket_or_container.clone(),
+            ));
+
+            // Add root if path is specified
+            if !destination.path.is_empty() {
+                config.push(("root".to_string(), format!("/{}", destination.path)));
+            }
+
+            // Automatically pick up environment variables
+            if let Ok(region) = std::env::var("AWS_REGION") {
+                config.push(("region".to_string(), region));
+            }
+            if let Ok(access_key) = std::env::var("AWS_ACCESS_KEY_ID") {
+                config.push(("access_key_id".to_string(), access_key));
+            }
+            if let Ok(secret_key) = std::env::var("AWS_SECRET_ACCESS_KEY") {
+                config.push(("secret_access_key".to_string(), secret_key));
+            }
+            if let Ok(session_token) = std::env::var("AWS_SESSION_TOKEN") {
+                config.push(("session_token".to_string(), session_token));
+            }
+
+            // Custom endpoint support
+            if let Some(endpoint) = &destination.endpoint {
+                config.push(("endpoint".to_string(), endpoint.clone()));
+            } else if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
+                config.push(("endpoint".to_string(), endpoint));
+            }
+        }
+        StorageType::Azure => {
+            config.push((
+                "container".to_string(),
+                destination.bucket_or_container.clone(),
+            ));
+
+            if !destination.path.is_empty() {
+                config.push(("root".to_string(), format!("/{}", destination.path)));
+            }
+
+            // Automatically pick up environment variables
+            if let Ok(account_name) = std::env::var("AZURE_STORAGE_ACCOUNT") {
+                config.push(("account_name".to_string(), account_name));
+            }
+            if let Ok(account_key) = std::env::var("AZURE_STORAGE_KEY") {
+                config.push(("account_key".to_string(), account_key));
+            }
+        }
+        StorageType::Gcs => {
+            config.push((
+                "bucket".to_string(),
+                destination.bucket_or_container.clone(),
+            ));
+
+            if !destination.path.is_empty() {
+                config.push(("root".to_string(), format!("/{}", destination.path)));
+            }
+
+            // Automatically pick up environment variables
+            if let Ok(credential) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+                config.push(("credential".to_string(), credential));
+            }
+        }
+        StorageType::Memory => {
+            // Memory service doesn't need credentials
+        }
+    }
+
+    Ok(config)
+}
+
+/// Get the scheme for the storage type
+fn get_scheme(destination: &StorageDestination) -> Scheme {
+    match destination.storage_type {
+        StorageType::S3 => Scheme::S3,
+        StorageType::Azure => Scheme::Azblob,
+        StorageType::Gcs => Scheme::Gcs,
+        StorageType::Memory => Scheme::Memory,
+    }
+}
+
+/// Create an OpenDAL operator using the original manual approach (fallback)
+fn create_operator_manual(destination: &StorageDestination) -> Result<Operator> {
     match destination.storage_type {
         StorageType::S3 => {
             let mut builder = services::S3::default().bucket(&destination.bucket_or_container);

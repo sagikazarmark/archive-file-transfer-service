@@ -12,3 +12,4 @@ devenv.local.yaml
 target/
 
 /var/
+.env

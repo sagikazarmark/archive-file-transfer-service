@@ -68,34 +68,63 @@ export FILE_TRANSFER_USER_AGENT="MyApp/1.0 file-transfer-service/0.1.0"
 export FILE_TRANSFER_MAX_REDIRECTS=5
 ```
 
-### Storage Provider Credentials
+### Enhanced Environment Variable Support
+
+The service now uses an improved credential detection system that automatically picks up standard environment variables for all storage providers. This provides better integration with existing tooling and cloud environments.
 
 #### AWS S3 / S3-Compatible Storage
 ```bash
+# Standard AWS environment variables (automatically detected)
 export AWS_REGION=us-east-1
 export AWS_ACCESS_KEY_ID=your-access-key
 export AWS_SECRET_ACCESS_KEY=your-secret-key
+export AWS_SESSION_TOKEN=your-session-token  # For temporary credentials
 export AWS_ENDPOINT_URL=https://custom-endpoint.com  # For S3-compatible storage
+
+# Examples for different providers:
+# Cloudflare R2
+export AWS_ACCESS_KEY_ID=your-r2-token
+export AWS_SECRET_ACCESS_KEY=your-r2-secret
+export AWS_ENDPOINT_URL=https://account.r2.cloudflarestorage.com
+export AWS_REGION=auto
+
+# MinIO
+export AWS_ACCESS_KEY_ID=minioadmin
+export AWS_SECRET_ACCESS_KEY=minioadmin
+export AWS_ENDPOINT_URL=https://minio.yourdomain.com
+export AWS_REGION=us-east-1
 ```
 
 #### Azure Blob Storage
 ```bash
+# Standard Azure environment variables (automatically detected)
 export AZURE_STORAGE_ACCOUNT=your-account-name
 export AZURE_STORAGE_KEY=your-account-key
 ```
 
 #### Google Cloud Storage
 ```bash
+# Standard GCP environment variables (automatically detected)
 export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
 ```
 
 ### Cloud Provider Credentials
 
-The service also supports cloud-native authentication:
+The service supports both explicit credentials and cloud-native authentication:
 
-- **AWS**: IAM roles, instance profiles, ECS task roles
-- **Azure**: Managed identities, service principals
-- **GCP**: Service accounts, workload identity
+- **AWS**: Environment variables, IAM roles, instance profiles, ECS task roles
+- **Azure**: Environment variables, managed identities, service principals  
+- **GCP**: Environment variables, service accounts, workload identity
+
+### Credential Chain Priority
+
+The service uses the following credential detection order:
+
+1. **Environment Variables**: Standard provider environment variables (AWS_*, AZURE_*, GOOGLE_*)
+2. **Cloud Provider Defaults**: IAM roles, managed identities, service accounts
+3. **Fallback**: Manual configuration (maintained for backward compatibility)
+
+This approach provides maximum compatibility with existing deployments while supporting modern cloud-native authentication patterns.
 
 ## Building
 
