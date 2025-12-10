@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::{create_operator, generate_storage_url, StorageConfig, TransferRequest};
+    use crate::{create_operator, generate_storage_url, DownloadRequest, StorageConfig};
     use serde_json;
 
     #[test]
@@ -65,7 +65,7 @@ mod tests {
             "content_type": "application/pdf"
         }"#;
 
-        let request: TransferRequest = serde_json::from_str(json).unwrap();
+        let request: DownloadRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.url, "https://example.com/file.pdf");
         assert_eq!(request.destination_path, "uploads/file.pdf");
         assert_eq!(request.timeout_secs, 300);
@@ -82,7 +82,7 @@ mod tests {
             }
         }"#;
 
-        let request: TransferRequest = serde_json::from_str(json).unwrap();
+        let request: DownloadRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.timeout_secs, 300); // default timeout
         assert_eq!(request.content_type, None);
     }

@@ -31,7 +31,7 @@ pub enum StorageType {
 
 /// Request to transfer a file from URL to storage
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
-pub struct TransferRequest {
+pub struct DownloadRequest {
     /// URL to download from
     pub url: String,
     /// Destination storage URL (e.g., "s3://bucket/path/to/file", "azure://container/path/to/file")
@@ -45,7 +45,7 @@ pub struct TransferRequest {
 
 /// Response from the transfer operation
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct TransferResponse {
+pub struct DownloadResponse {
     pub success: bool,
     pub destination_url: String,
     pub size_bytes: u64,
@@ -114,18 +114,18 @@ impl ServiceConfig {
 
 /// File transfer service
 #[restate_sdk::service]
-pub trait FileTransferService {
-    /// Transfer a file from URL to object storage
-    async fn transfer(
-        request: Json<TransferRequest>,
-    ) -> Result<Json<TransferResponse>, HandlerError>;
+pub trait DownloadService {
+    /// Download a file from URL and save it to object storage
+    async fn download(
+        request: Json<DownloadRequest>,
+    ) -> Result<Json<DownloadResponse>, HandlerError>;
 }
 
-pub struct FileTransferServiceImpl {
+pub struct DownloadServiceImpl {
     config: ServiceConfig,
 }
 
-impl FileTransferServiceImpl {
+impl DownloadServiceImpl {
     /// Create a new FileTransferService with the given configuration
     pub fn new(config: ServiceConfig) -> Result<Self> {
         Ok(Self { config })
@@ -142,12 +142,12 @@ impl FileTransferServiceImpl {
     }
 }
 
-impl FileTransferService for FileTransferServiceImpl {
-    async fn transfer(
+impl DownloadService for DownloadServiceImpl {
+    async fn download(
         &self,
         ctx: Context<'_>,
-        request: Json<TransferRequest>,
-    ) -> Result<Json<TransferResponse>, HandlerError> {
+        request: Json<DownloadRequest>,
+    ) -> Result<Json<DownloadResponse>, HandlerError> {
         let request = request.into_inner();
 
         // Parse the destination URL
@@ -195,7 +195,7 @@ impl FileTransferService for FileTransferServiceImpl {
             })
             .await?;
 
-        Ok(Json(TransferResponse {
+        Ok(Json(DownloadResponse {
             success: true,
             destination_url: request.destination_url,
             size_bytes,
