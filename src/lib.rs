@@ -124,21 +124,13 @@ trait FileTransferService {
 }
 
 struct FileTransferServiceImpl {
-    client: reqwest::Client,
     config: ServiceConfig,
 }
 
 impl FileTransferServiceImpl {
     /// Create a new FileTransferService with the given configuration
     pub fn new(config: ServiceConfig) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.default_timeout_secs))
-            .user_agent(&config.user_agent)
-            .redirect(reqwest::redirect::Policy::limited(config.max_redirects))
-            .build()
-            .context("Failed to create HTTP client")?;
-
-        Ok(Self { client, config })
+        Ok(Self { config })
     }
 
     /// Create a new FileTransferService with default settings
@@ -175,24 +167,29 @@ impl FileTransferService for FileTransferServiceImpl {
         let size_bytes = ctx
             .run(|| {
                 let url = request.url.clone();
-                let client = if request.timeout_secs > 0 {
-                    // Create a client with custom timeout for this request
-                    let custom_client = reqwest::Client::builder()
-                        .timeout(Duration::from_secs(timeout_secs))
-                        .user_agent(&self.config.user_agent)
-                        .redirect(reqwest::redirect::Policy::limited(
-                            self.config.max_redirects,
-                        ))
-                        .build()
-                        .expect("Failed to create custom HTTP client");
-                    custom_client
-                } else {
-                    // Use the default service client
-                    self.client.clone()
-                };
+                let timeout = timeout_secs;
                 let dest = destination.clone();
                 let content_type = request.content_type.clone();
+                let config = self.config.clone();
+
                 async move {
+                    // Create client builder and apply timeout
+                    let client = reqwest::Client::builder()
+                        .user_agent(&config.user_agent)
+                        .redirect(reqwest::redirect::Policy::limited(config.max_redirects))
+                        .timeout(Duration::from_secs(if timeout > 0 {
+                            timeout
+                        } else {
+                            config.default_timeout_secs
+                        }))
+                        .build()
+                        .map_err(|e| {
+                            HandlerError::from(TerminalError::new(format!(
+                                "Failed to create HTTP client: {}",
+                                e
+                            )))
+                        })?;
+
                     stream_file_transfer_with_client(&client, &url, &dest, content_type.as_deref())
                         .await
                         .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
