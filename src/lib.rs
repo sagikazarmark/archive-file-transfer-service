@@ -3,9 +3,7 @@ use futures::StreamExt;
 use opendal::{services, Operator};
 use restate_sdk::{
     context::Context,
-    endpoint::Endpoint,
     errors::{HandlerError, TerminalError},
-    http_server::HttpServer,
     prelude::*,
     serde::Json,
 };
@@ -116,14 +114,14 @@ impl ServiceConfig {
 
 /// File transfer service
 #[restate_sdk::service]
-trait FileTransferService {
+pub trait FileTransferService {
     /// Transfer a file from URL to object storage
     async fn transfer(
         request: Json<TransferRequest>,
     ) -> Result<Json<TransferResponse>, HandlerError>;
 }
 
-struct FileTransferServiceImpl {
+pub struct FileTransferServiceImpl {
     config: ServiceConfig,
 }
 
@@ -359,17 +357,6 @@ pub fn create_operator(destination: &StorageDestination) -> Result<Operator> {
             Ok(Operator::new(builder)?.finish())
         }
     }
-}
-
-// Entry point for the service
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let service =
-        FileTransferServiceImpl::from_env().expect("Failed to create file transfer service");
-
-    HttpServer::new(Endpoint::builder().bind(service.serve()).build())
-        .listen_and_serve("0.0.0.0:9080".parse().unwrap())
-        .await;
 }
 
 // Tests module
