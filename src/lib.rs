@@ -507,6 +507,8 @@ fn create_operator_manual(destination: &StorageDestination) -> Result<Operator> 
     }
 }
 
+pub mod config;
+
 // Tests module
 #[cfg(test)]
 mod tests;
