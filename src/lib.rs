@@ -1,6 +1,7 @@
 use anyhow::{Context as AnyhowContext, Result};
-use bytes::Bytes;
+use futures::StreamExt;
 use opendal::{services, Operator};
+
 use restate_sdk::{
     context::Context,
     endpoint::Endpoint,
@@ -64,7 +65,7 @@ fn default_timeout() -> u64 {
 pub struct TransferResponse {
     pub success: bool,
     pub destination_path: String,
-    pub size_bytes: usize,
+    pub size_bytes: u64,
     pub storage_url: Option<String>,
 }
 
@@ -87,40 +88,29 @@ impl FileTransferService for FileTransferServiceImpl {
     ) -> Result<Json<TransferResponse>, HandlerError> {
         let request = request.into_inner();
 
-        // Step 1: Download file from URL
-        let file_data = ctx
+        // Stream file directly from URL to storage in a single atomic operation
+        let size_bytes = ctx
             .run(|| {
                 let url = request.url.clone();
                 let timeout = request.timeout_secs;
+                let storage_config = request.storage.clone();
+                let dest_path = request.destination_path.clone();
+                let content_type = request.content_type.clone();
                 async move {
-                    download_file(&url, timeout)
-                        .await
-                        .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
+                    stream_file_transfer(
+                        &url,
+                        timeout,
+                        &storage_config,
+                        &dest_path,
+                        content_type.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
                 }
             })
             .await?;
 
-        let size_bytes = file_data.len();
-
-        // Step 2: Create operator for the storage backend (not journaled since it's not serializable)
-        let operator = create_operator(&request.storage)
-            .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
-
-        // Step 3: Upload to storage
-        ctx.run(|| {
-            let operator = operator.clone();
-            let dest_path = request.destination_path.clone();
-            let data = file_data.clone();
-            let content_type = request.content_type.clone();
-            async move {
-                upload_file(&operator, &dest_path, data, content_type.as_deref())
-                    .await
-                    .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
-            }
-        })
-        .await?;
-
-        // Step 4: Generate storage URL if possible
+        // Generate storage URL if possible
         let storage_url = generate_storage_url(&request.storage, &request.destination_path);
 
         Ok(Json(TransferResponse {
@@ -132,13 +122,21 @@ impl FileTransferService for FileTransferServiceImpl {
     }
 }
 
-/// Download file from URL
-async fn download_file(url: &str, timeout_secs: u64) -> Result<Bytes> {
+/// Stream file directly from URL to storage without loading into memory
+async fn stream_file_transfer(
+    url: &str,
+    timeout_secs: u64,
+    storage_config: &StorageConfig,
+    destination_path: &str,
+    content_type: Option<&str>,
+) -> Result<u64> {
+    // Create HTTP client with timeout
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .context("Failed to create HTTP client")?;
 
+    // Start the HTTP request
     let response = client
         .get(url)
         .send()
@@ -149,12 +147,46 @@ async fn download_file(url: &str, timeout_secs: u64) -> Result<Bytes> {
         anyhow::bail!("HTTP request failed with status: {}", response.status());
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .with_context(|| "Failed to read response body")?;
+    // Create storage operator
+    let operator = create_operator(storage_config).context("Failed to create storage operator")?;
 
-    Ok(bytes)
+    // Get the response stream
+    let mut stream = response.bytes_stream();
+    let mut size_bytes = 0u64;
+
+    // Create a writer for the storage backend
+    let mut writer = if let Some(ct) = content_type {
+        operator
+            .writer_with(destination_path)
+            .content_type(ct)
+            .await
+            .context("Failed to create storage writer")?
+    } else {
+        operator
+            .writer(destination_path)
+            .await
+            .context("Failed to create storage writer")?
+    };
+
+    // Stream data directly from HTTP response to storage
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = chunk_result.with_context(|| "Failed to read chunk from HTTP response")?;
+
+        size_bytes += chunk.len() as u64;
+
+        writer
+            .write(chunk)
+            .await
+            .context("Failed to write chunk to storage")?;
+    }
+
+    // Close the writer to finalize the upload
+    writer
+        .close()
+        .await
+        .context("Failed to finalize storage upload")?;
+
+    Ok(size_bytes)
 }
 
 /// Create an OpenDAL operator for the specified storage backend
@@ -203,29 +235,6 @@ pub fn create_operator(config: &StorageConfig) -> Result<Operator> {
             Ok(Operator::new(builder)?.finish())
         }
     }
-}
-
-/// Upload file to storage
-async fn upload_file(
-    operator: &Operator,
-    path: &str,
-    data: Bytes,
-    content_type: Option<&str>,
-) -> Result<()> {
-    if let Some(ct) = content_type {
-        operator
-            .write_with(path, data)
-            .content_type(ct)
-            .await
-            .with_context(|| "Failed to upload file to storage")?;
-    } else {
-        operator
-            .write(path, data)
-            .await
-            .with_context(|| "Failed to upload file to storage")?;
-    }
-
-    Ok(())
 }
 
 /// Generate a storage URL for the uploaded file (if applicable)
