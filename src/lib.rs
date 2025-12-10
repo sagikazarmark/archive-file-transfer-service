@@ -6,6 +6,7 @@ use restate_sdk::{
     endpoint::Endpoint,
     errors::{HandlerError, TerminalError},
     http_server::HttpServer,
+    prelude::*,
     serde::Json,
 };
 use schemars::JsonSchema;
@@ -81,30 +82,43 @@ struct FileTransferServiceImpl;
 impl FileTransferService for FileTransferServiceImpl {
     async fn transfer(
         &self,
-        _ctx: Context<'_>,
+        ctx: Context<'_>,
         request: Json<TransferRequest>,
     ) -> Result<Json<TransferResponse>, HandlerError> {
         let request = request.into_inner();
+
         // Step 1: Download file from URL
-        let file_data = download_file(&request.url, request.timeout_secs)
-            .await
-            .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
+        let file_data = ctx
+            .run(|| {
+                let url = request.url.clone();
+                let timeout = request.timeout_secs;
+                async move {
+                    download_file(&url, timeout)
+                        .await
+                        .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
+                }
+            })
+            .await?;
 
         let size_bytes = file_data.len();
 
-        // Step 2: Create operator for the storage backend
+        // Step 2: Create operator for the storage backend (not journaled since it's not serializable)
         let operator = create_operator(&request.storage)
             .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
 
         // Step 3: Upload to storage
-        upload_file(
-            &operator,
-            &request.destination_path,
-            file_data,
-            request.content_type.as_deref(),
-        )
-        .await
-        .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))?;
+        ctx.run(|| {
+            let operator = operator.clone();
+            let dest_path = request.destination_path.clone();
+            let data = file_data.clone();
+            let content_type = request.content_type.clone();
+            async move {
+                upload_file(&operator, &dest_path, data, content_type.as_deref())
+                    .await
+                    .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
+            }
+        })
+        .await?;
 
         // Step 4: Generate storage URL if possible
         let storage_url = generate_storage_url(&request.storage, &request.destination_path);
