@@ -91,6 +91,55 @@ pub struct DownloadResponse {
     pub size_bytes: u64,
 }
 
+/// Request for path-only download service (operator is pre-configured)
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct PathOnlyDownloadRequest {
+    /// URL to download from
+    pub url: Url,
+    /// Path within the storage system (relative to operator's root)
+    pub path: String,
+    /// Timeout in seconds (0 = use service default)
+    #[serde(default)]
+    pub timeout_secs: u64,
+    /// Optional content type to set on the uploaded file
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+/// Response for path-only download service
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct PathOnlyDownloadResponse {
+    pub success: bool,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// Enhanced request that supports both URL-based and path-only downloads
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct EnhancedDownloadRequest {
+    /// URL to download from
+    pub url: Url,
+    /// Path for the file
+    pub path: String,
+    /// Optional destination URL (if not provided, uses injected operator)
+    pub destination_url: Option<String>,
+    /// Timeout in seconds (0 = use service default)
+    #[serde(default)]
+    pub timeout_secs: u64,
+    /// Optional content type to set on the uploaded file
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+/// Enhanced response that works for both patterns
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct EnhancedDownloadResponse {
+    pub success: bool,
+    pub path: String,
+    pub destination_url: Option<String>,
+    pub size_bytes: u64,
+}
+
 /// Service configuration
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
@@ -100,6 +149,18 @@ pub struct ServiceConfig {
     pub user_agent: String,
     /// Maximum number of redirects to follow
     pub max_redirects: usize,
+}
+
+fn default_timeout() -> u64 {
+    300 // 5 minutes
+}
+
+fn default_user_agent() -> String {
+    "file-transfer-service/1.0".to_string()
+}
+
+fn default_max_redirects() -> usize {
+    3
 }
 
 impl Default for ServiceConfig {
@@ -153,16 +214,59 @@ impl ServiceConfig {
 }
 
 /// File transfer service
-#[restate_sdk::service]
+/// Download service trait for URL-based downloads
 pub trait DownloadService {
     /// Download a file from URL and save it to object storage
     async fn download(
+        &self,
+        ctx: Context<'_>,
         request: Json<DownloadRequest>,
     ) -> Result<Json<DownloadResponse>, HandlerError>;
 }
 
+/// Path-only download service that works with a pre-configured operator
+pub trait PathOnlyDownloadService {
+    /// Download a file from URL and save it to the pre-configured storage using only a path
+    async fn download_to_path(
+        &self,
+        ctx: Context<'_>,
+        request: Json<PathOnlyDownloadRequest>,
+    ) -> Result<Json<PathOnlyDownloadResponse>, HandlerError>;
+}
+
+/// Enhanced file transfer service that supports both URL-based and path-only downloads
+#[restate_sdk::service]
+pub trait EnhancedFileTransfer {
+    /// Download using URL-based approach (creates operator from destination URL)
+    async fn download_with_url(
+        request: Json<DownloadRequest>,
+    ) -> HandlerResult<Json<DownloadResponse>>;
+
+    /// Download using path-only approach (uses pre-configured operator)
+    async fn download_with_path(
+        request: Json<PathOnlyDownloadRequest>,
+    ) -> HandlerResult<Json<PathOnlyDownloadResponse>>;
+
+    /// Enhanced download that supports both patterns in one method
+    async fn download_enhanced(
+        request: Json<EnhancedDownloadRequest>,
+    ) -> HandlerResult<Json<EnhancedDownloadResponse>>;
+}
+
 pub struct DownloadServiceImpl {
     config: ServiceConfig,
+}
+
+/// Path-only download service implementation with injected operator
+pub struct PathOnlyDownloadServiceImpl {
+    config: ServiceConfig,
+    operator: Operator,
+}
+
+/// Enhanced service implementation that supports both patterns
+pub struct EnhancedFileTransferService {
+    config: ServiceConfig,
+    operator: Option<Operator>, // None means use URL-based approach
 }
 
 impl DownloadServiceImpl {
@@ -179,6 +283,61 @@ impl DownloadServiceImpl {
     /// Create a new FileTransferService using environment variable configuration
     pub fn from_env() -> Result<Self> {
         Self::new(ServiceConfig::from_env())
+    }
+}
+
+impl EnhancedFileTransferService {
+    /// Create service with URL-based approach (no pre-configured operator)
+    pub fn new_url_based(config: ServiceConfig) -> Result<Self> {
+        Ok(Self {
+            config,
+            operator: None,
+        })
+    }
+
+    /// Create service with path-only approach (pre-configured operator)
+    pub fn new_path_only(config: ServiceConfig, operator: Operator) -> Result<Self> {
+        Ok(Self {
+            config,
+            operator: Some(operator),
+        })
+    }
+
+    /// Create URL-based service with defaults
+    pub fn url_based_with_defaults() -> Result<Self> {
+        Self::new_url_based(ServiceConfig::default())
+    }
+
+    /// Create path-only service with defaults
+    pub fn path_only_with_defaults(operator: Operator) -> Result<Self> {
+        Self::new_path_only(ServiceConfig::default(), operator)
+    }
+
+    /// Create URL-based service from environment
+    pub fn url_based_from_env() -> Result<Self> {
+        Self::new_url_based(ServiceConfig::from_env())
+    }
+
+    /// Create path-only service from environment
+    pub fn path_only_from_env(operator: Operator) -> Result<Self> {
+        Self::new_path_only(ServiceConfig::from_env(), operator)
+    }
+}
+
+impl PathOnlyDownloadServiceImpl {
+    /// Create a new PathOnlyDownloadService with the given configuration and operator
+    pub fn new(config: ServiceConfig, operator: Operator) -> Result<Self> {
+        Ok(Self { config, operator })
+    }
+
+    /// Create a new PathOnlyDownloadService with default settings and the given operator
+    pub fn with_defaults(operator: Operator) -> Result<Self> {
+        Self::new(ServiceConfig::default(), operator)
+    }
+
+    /// Create a new PathOnlyDownloadService using environment variable configuration and the given operator
+    pub fn from_env(operator: Operator) -> Result<Self> {
+        Self::new(ServiceConfig::from_env(), operator)
     }
 }
 
@@ -238,6 +397,140 @@ impl DownloadService for DownloadServiceImpl {
         Ok(Json(DownloadResponse {
             success: true,
             destination_url: request.destination_url,
+            size_bytes,
+        }))
+    }
+}
+
+impl EnhancedFileTransfer for EnhancedFileTransferService {
+    async fn download_with_url(
+        &self,
+        ctx: Context<'_>,
+        request: Json<DownloadRequest>,
+    ) -> HandlerResult<Json<DownloadResponse>> {
+        let url_service = DownloadServiceImpl::new(self.config.clone())?;
+        url_service.download(ctx, request).await
+    }
+
+    async fn download_with_path(
+        &self,
+        ctx: Context<'_>,
+        request: Json<PathOnlyDownloadRequest>,
+    ) -> HandlerResult<Json<PathOnlyDownloadResponse>> {
+        let operator = self.operator.as_ref().ok_or_else(|| {
+            HandlerError::from(TerminalError::new(
+                "No operator configured for path-only downloads".to_string(),
+            ))
+        })?;
+
+        let path_service = PathOnlyDownloadServiceImpl::new(self.config.clone(), operator.clone())?;
+        path_service.download_to_path(ctx, request).await
+    }
+
+    async fn download_enhanced(
+        &self,
+        ctx: Context<'_>,
+        request: Json<EnhancedDownloadRequest>,
+    ) -> HandlerResult<Json<EnhancedDownloadResponse>> {
+        let request = request.into_inner();
+
+        // Decide which approach to use based on request
+        if let Some(destination_url) = &request.destination_url {
+            // Use URL-based approach
+            let url_request = Json(DownloadRequest {
+                url: request.url.clone(),
+                path: request.path.clone().into(),
+                destination_url: destination_url.clone(),
+                timeout_secs: request.timeout_secs,
+                content_type: request.content_type.clone(),
+            });
+
+            let response = self.download_with_url(ctx, url_request).await?;
+            Ok(Json(EnhancedDownloadResponse {
+                success: response.0.success,
+                path: request.path,
+                destination_url: Some(response.0.destination_url),
+                size_bytes: response.0.size_bytes,
+            }))
+        } else {
+            // Use path-only approach
+            let path_request = Json(PathOnlyDownloadRequest {
+                url: request.url,
+                path: request.path.clone(),
+                timeout_secs: request.timeout_secs,
+                content_type: request.content_type,
+            });
+
+            let response = self.download_with_path(ctx, path_request).await?;
+            Ok(Json(EnhancedDownloadResponse {
+                success: response.0.success,
+                path: response.0.path,
+                destination_url: None,
+                size_bytes: response.0.size_bytes,
+            }))
+        }
+    }
+}
+
+impl PathOnlyDownloadService for PathOnlyDownloadServiceImpl {
+    async fn download_to_path(
+        &self,
+        ctx: Context<'_>,
+        request: Json<PathOnlyDownloadRequest>,
+    ) -> Result<Json<PathOnlyDownloadResponse>, HandlerError> {
+        let request = request.into_inner();
+
+        // Use per-request timeout or fall back to service default
+        let timeout_secs = if request.timeout_secs > 0 {
+            request.timeout_secs
+        } else {
+            self.config.default_timeout_secs
+        };
+
+        // Stream file directly from URL to storage using the injected operator
+        let size_bytes = ctx
+            .run(|| {
+                let url = request.url.clone();
+                let path = request.path.clone();
+                let timeout = timeout_secs;
+                let content_type = request.content_type.clone();
+                let config = self.config.clone();
+                let operator = self.operator.clone();
+
+                async move {
+                    // Create client builder and apply timeout
+                    let client = reqwest::Client::builder()
+                        .user_agent(&config.user_agent)
+                        .redirect(reqwest::redirect::Policy::limited(config.max_redirects))
+                        .timeout(Duration::from_secs(if timeout > 0 {
+                            timeout
+                        } else {
+                            config.default_timeout_secs
+                        }))
+                        .build()
+                        .map_err(|e| {
+                            HandlerError::from(TerminalError::new(format!(
+                                "Failed to create HTTP client: {}",
+                                e
+                            )))
+                        })?;
+
+                    stream_file_transfer_with_operator(
+                        &client,
+                        url,
+                        &operator,
+                        &path,
+                        content_type.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| HandlerError::from(TerminalError::new(e.to_string())))
+                }
+            })
+            .await?;
+
+        Ok(Json(PathOnlyDownloadResponse {
+            success: true,
+            path: request.path,
             size_bytes,
         }))
     }
@@ -315,6 +608,64 @@ async fn stream_file_transfer_with_client(
     } else {
         operator
             .writer(&destination.path)
+            .await
+            .context("Failed to create storage writer")?
+    };
+
+    // Stream data directly from HTTP response to storage
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = chunk_result.with_context(|| "Failed to read chunk from HTTP response")?;
+
+        size_bytes += chunk.len() as u64;
+
+        writer
+            .write(chunk)
+            .await
+            .context("Failed to write chunk to storage")?;
+    }
+
+    // Close the writer to finalize the upload
+    writer
+        .close()
+        .await
+        .context("Failed to finalize storage upload")?;
+
+    Ok(size_bytes)
+}
+
+/// Stream file transfer using a pre-configured operator
+async fn stream_file_transfer_with_operator(
+    client: &reqwest::Client,
+    url: Url,
+    operator: &Operator,
+    path: &str,
+    content_type: Option<&str>,
+) -> Result<u64> {
+    // Start the HTTP request
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| "Failed to send HTTP request")?;
+
+    if !response.status().is_success() {
+        anyhow::bail!("HTTP request failed with status: {}", response.status());
+    }
+
+    // Get the response stream
+    let mut stream = response.bytes_stream();
+    let mut size_bytes = 0u64;
+
+    // Create a writer for the storage backend using the provided operator
+    let mut writer = if let Some(ct) = content_type {
+        operator
+            .writer_with(path)
+            .content_type(ct)
+            .await
+            .context("Failed to create storage writer")?
+    } else {
+        operator
+            .writer(path)
             .await
             .context("Failed to create storage writer")?
     };
@@ -507,7 +858,10 @@ fn create_operator_manual(destination: &StorageDestination) -> Result<Operator> 
     }
 }
 
+pub mod common;
 pub mod config;
+pub mod lib2;
+pub mod lib3;
 
 // Tests module
 #[cfg(test)]

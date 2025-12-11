@@ -39,6 +39,8 @@ opendal = { version = "0.55", features = [
 ] }
 figment = { version = "0.10.19", features = ["env"] }
 humantime-serde = "1.1.1"
+content_disposition = "0.4.0"
+typed-path = "0.12.0"
 
 # For Cloudflare Workers
 [target.'cfg(target_arch = "wasm32")'.dependencies]

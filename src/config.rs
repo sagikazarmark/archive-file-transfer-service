@@ -2,11 +2,21 @@ use restate_sdk::prelude::{HandlerOptions, ServiceOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
+use url::Url;
 
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
 pub struct Settings {
     #[serde(default)]
     pub restate: RestateConfig,
+
+    #[serde(default)]
+    pub store: StoreConfig,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Default)]
+pub struct StoreConfig {
+    #[serde(default)]
+    pub url: Option<Url>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
