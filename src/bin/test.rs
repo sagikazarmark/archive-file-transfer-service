@@ -1,5 +1,3 @@
-use opendal::layers::LoggingLayer;
-use opendal::Operator;
 use typed_path::UnixPathBuf;
 use url::Url;
 
