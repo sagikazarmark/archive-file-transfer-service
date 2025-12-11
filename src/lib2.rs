@@ -109,26 +109,30 @@ impl Downloader for DownloaderImpl {
                         .into());
                     }
 
-                    let filename;
-
                     let mut output_url = output.url.clone();
 
-                    if output_url.path().is_empty() || output_url.path().ends_with("/") {
-                        filename = filename_from_response(&response)?;
-                    } else {
-                        filename = output_url
-                            .path_segments()
-                            .and_then(|s| s.last())
-                            .map(String::from)
-                            .unwrap_or_else(|| "download".to_string());
+                    let filename =
+                        if output_url.path().is_empty() || output_url.path().ends_with('/') {
+                            // Path is empty or is a directory, get filename from response
+                            filename_from_response(&response)?
+                        } else {
+                            // Extract filename from URL path and remove it from the URL
+                            let filename = output_url
+                                .path_segments()
+                                .and_then(|s| s.last())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .unwrap_or_else(|| "download".into());
 
-                        output_url
-                            .path_segments_mut()
-                            .map_err(|_| "cannot modify path")?
-                            .pop();
-                    }
+                            output_url
+                                .path_segments_mut()
+                                .map_err(|_| anyhow::anyhow!("Cannot modify URL path"))?
+                                .pop();
 
-                    let operator = Operator::from_uri(output_url.to_string())
+                            filename
+                        };
+
+                    let operator = Operator::from_uri(output_url.as_str())
                         .context("Failed to create operator from config")?
                         .layer(LoggingLayer::default());
 

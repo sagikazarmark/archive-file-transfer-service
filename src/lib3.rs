@@ -108,7 +108,7 @@ impl Downloader for DownloaderImpl {
                         &self.operator,
                         response.headers(),
                         filepath,
-                        output.and_then(|o| Some(o.base)),
+                        output.map(|o| o.base),
                     )
                     .await?;
 
