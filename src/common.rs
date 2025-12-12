@@ -8,6 +8,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     Response,
 };
+use restate_sdk::errors::{HandlerError, TerminalError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typed_path::UnixPathBuf;
@@ -26,7 +27,7 @@ pub struct RequestOptions {
 }
 
 impl TryFrom<RequestOptions> for HeaderMap {
-    type Error = Box<dyn std::error::Error>;
+    type Error = anyhow::Error;
 
     fn try_from(config: RequestOptions) -> Result<Self, Self::Error> {
         let mut map = HeaderMap::new();
@@ -68,7 +69,7 @@ pub(crate) fn create_request(
     client: &reqwest::Client,
     url: Url,
     options: Option<RequestOptions>,
-) -> Result<reqwest::RequestBuilder, Box<dyn std::error::Error>> {
+) -> Result<reqwest::RequestBuilder> {
     let mut request = client.get(url);
 
     if let Some(options) = options {
@@ -81,6 +82,19 @@ pub(crate) fn create_request(
     }
 
     Ok(request)
+}
+
+pub(crate) async fn send_request(
+    client: &reqwest::Client,
+    url: Url,
+    options: Option<RequestOptions>,
+) -> Result<reqwest::Response, HandlerError> {
+    create_request(client, url, options)
+        .map_err(terminal)?
+        .send()
+        .await?
+        .error_for_status()
+        .map_err(http_error)
 }
 
 pub(crate) fn filename_from_response(response: &Response) -> Result<String> {
@@ -173,4 +187,44 @@ where
         .context("Failed to finalize storage upload")?;
 
     Ok(size)
+}
+
+pub async fn process_download(
+    operator: &Operator,
+    response: reqwest::Response,
+    filepath: String,
+    output: Option<OutputOptions>,
+) -> Result<u64, HandlerError> {
+    let writer = create_writer(operator, response.headers(), filepath, output).await?;
+
+    let stream = response.bytes_stream();
+
+    let size = stream_file(stream, writer)
+        .await
+        .context("Failed to stream file to storage")?;
+
+    Ok(size)
+}
+
+pub fn terminal_error(err: anyhow::Error) -> TerminalError {
+    TerminalError::new(err.to_string())
+}
+/// Convert an error to a terminal HandlerError
+pub fn terminal<E: std::fmt::Display>(e: E) -> HandlerError {
+    TerminalError::new(e.to_string()).into()
+}
+
+pub fn http_error(e: reqwest::Error) -> HandlerError {
+    match e.status() {
+        Some(status) => {
+            let err = anyhow::Error::new(e)
+                .context(format!("HTTP request failed with status: {}", status));
+            if status.is_client_error() {
+                terminal(err)
+            } else {
+                err.into()
+            }
+        }
+        None => e.into(),
+    }
 }
