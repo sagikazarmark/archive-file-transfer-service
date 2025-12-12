@@ -11,7 +11,6 @@ use reqwest::{
 use restate_sdk::errors::{HandlerError, TerminalError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use typed_path::UnixPathBuf;
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -112,23 +111,6 @@ fn filename_from_headers(headers: &HeaderMap) -> Option<String> {
         .get("content-disposition")
         .and_then(|cd| cd.to_str().ok())
         .and_then(|cd| parse_content_disposition(cd).filename_full())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-#[schemars(transparent)]
-pub struct PosixPath(String);
-
-impl Into<UnixPathBuf> for PosixPath {
-    fn into(self) -> UnixPathBuf {
-        self.as_unix_path()
-    }
-}
-
-impl PosixPath {
-    pub fn as_unix_path(&self) -> UnixPathBuf {
-        UnixPathBuf::from(&self.0)
-    }
 }
 
 pub(crate) async fn create_writer(

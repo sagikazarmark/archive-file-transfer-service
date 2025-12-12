@@ -6,11 +6,11 @@ use reqwest::Response;
 use restate_sdk::{context::Context, errors::HandlerError, prelude::*, serde::Json};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use typed_path::UnixPathBuf;
 use url::Url;
 
 use crate::common::{
-    self, filename_from_response, process_download, send_request, DownloadResponse, PosixPath,
-    RequestOptions,
+    self, filename_from_response, process_download, send_request, DownloadResponse, RequestOptions,
 };
 
 /// Request to download a file from URL and save it to storage
@@ -90,6 +90,23 @@ impl Downloader for DownloaderImpl {
         let size = ctx.run(|| self._download(request)).await?;
 
         Ok(Json(DownloadResponse { size }))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+#[schemars(transparent)]
+pub struct PosixPath(String);
+
+impl Into<UnixPathBuf> for PosixPath {
+    fn into(self) -> UnixPathBuf {
+        self.as_unix_path()
+    }
+}
+
+impl PosixPath {
+    pub fn as_unix_path(&self) -> UnixPathBuf {
+        UnixPathBuf::from(&self.0)
     }
 }
 

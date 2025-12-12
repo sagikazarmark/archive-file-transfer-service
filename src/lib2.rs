@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::common::{
-    self, filename_from_response, process_download, send_request, terminal, RequestOptions,
+    self, filename_from_response, process_download, send_request, terminal, DownloadResponse,
+    RequestOptions,
 };
 
 /// Request to download a file from URL and save it to storage
@@ -28,7 +29,10 @@ pub struct DownloadRequest {
 
 fn example_download_request() -> DownloadRequest {
     DownloadRequest {
-        url: Url::parse("https://example.com/file.pdf").unwrap(),
+        url: Url::parse(
+            "https://download.blender.org/peach/bigbuckbunny_movies/big_buck_bunny_1080p_h264.mov",
+        )
+        .unwrap(),
         request: None,
         output: OutputOptions {
             url: Url::parse("s3://bucket").unwrap(),
@@ -40,20 +44,13 @@ fn example_download_request() -> DownloadRequest {
     }
 }
 
-/// Request to transfer a file from URL to storage
+/// Output options for a downloaded file
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct OutputOptions {
-    /// URL to download from
+    /// Storage URL to save the file to
     pub url: Url,
     #[serde(flatten)]
     common: common::OutputOptions,
-}
-
-/// Response from the transfer operation
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadResponse {
-    pub size: u64,
 }
 
 #[restate_sdk::service]
